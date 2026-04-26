@@ -2,6 +2,7 @@
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <random>
 #include <vector>
 
 /**
@@ -39,7 +40,6 @@ double compute_distance(Coord i, Coord j) {
     return std::sqrt(dx * dx + dy * dy);
 }
 
-
 struct Saving {
     int i, j;
     double value;
@@ -67,24 +67,170 @@ class Solver {
     Config config;
     std::vector<std::vector<double>> pheromone;
     std::vector<Saving> savings;
+    std::mt19937 rng;
 
     Solution best;
+    double best_cost = -1;
 
 public:
-    explicit Solver(ProblemSet ps, Config config) : ps(std::move(ps)), config(std::move(config)) {
+    explicit Solver(ProblemSet ps, Config config) : ps(std::move(ps)), config(std::move(config)), rng(std::random_device{}()) {
         // init savings + pheromone matrix
         compute_savings();
         init_pheromone_matrix();
+        this->config.num_ants = ps.dimensions;
     }
 
     void solve() {
         for (auto it = 0; it < config.max_iter; ++it) {
+            // start with n tours (depot -> c_i for all customers)
+            std::vector<Solution> ants(config.num_ants);
+
+            for (int a = 0; a < config.num_ants; ++a) {
+                Solution s = construct_solution();
+
+                // TODO: local search here
+                auto cost = solution_cost(s);
+
+                if (cost < best_cost) {
+                    best = s;
+                    best_cost = cost;
+                }
+
+                ants.push_back(s);
+            }
+
+            pheromone_update(ants);
         }
     }
 
 private:
     // construct solution per ant
     Solution construct_solution() {
+        // generate candidate list of len n/4 (must only contain valid next customers) (3.4.1 + 5.7.7)
+
+        // if no customer can be added w/o making tour infeasible -> clos tour by returning to depot
+        // new tour started afterwards if there remaining unvisited customers
+
+        // start with n individual tours
+        // merge tours if fesiblie
+        // choose next 2 tours to be merge based on random_proportional_rule
+        // chhose customers from a candidate list containing (i,j) pairs that correspond to the largest n/4 largest savings
+
+        int N = ps.dimensions;
+
+        // route[i] -> {0, 1, 3, ... } ~ 0 -> 1 -> 3 ....
+        Solution routes(N-1);
+        // truck_capacity[i] -> space taken up by truck on route i
+        std::vector<double> truck_capacity(N-1, 0);
+        // maps customer -> route in routes vector (customer can only be visited by 1 route)
+        std::vector<int> customer_routes(N, -1);
+
+
+        for (int c=0; c < N; ++c) {
+            // ignore depot
+            if (c == ps.depot_idx) continue;
+
+            routes.push_back({c});
+            customer_routes[c] = routes.size() - 1; // point to index of route that was just added
+            truck_capacity[c-1] = ps.demands[c]; // add demand of customer i to truck on their route
+        }
+
+        // L - size of cand list (n/4)
+        auto L = (N-1) / 4;
+
+        while (true) {
+            std::vector<int> candidate_list;
+            std::vector<double> weights;
+
+
+            // get candidate list
+            for (int l = 0; l < L; ++l) {
+                auto i = savings[l].i;
+                auto j = savings[l].j;
+                auto route_i_idx = customer_routes[i];
+                auto route_j_idx = customer_routes[j];
+                auto c_i_curr_route = routes[route_i_idx];
+                auto c_j_curr_route = routes[route_j_idx];
+
+                // already share route -> don't merge
+                if (route_i_idx == route_j_idx) continue;
+
+                // check feasability -> can't exceed truck max capacity (D)
+                if (truck_capacity[route_i_idx] + truck_capacity[route_j_idx] > ps.capacity) continue;
+
+                // can only merge if i/j are the endpoints of routes[c_i_route_idx] etc.
+                if (c_i_curr_route.front() != i && c_i_curr_route.back() != i && c_j_curr_route.front() != j && c_j_curr_route.back() != j) {
+                    continue;
+                }
+
+                // route is feasible -> compute weight
+                // [p_ij]^alpha * [eta_ij]^beta
+                auto pher = std::pow(pheromone[i][j], config.alpha);
+                auto eta = std::pow(savings[l].value, config.beta);
+                auto weight = pher * eta;
+
+                candidate_list.push_back(l);
+                weights.push_back(weight);
+            }
+
+            // select merge candidate from l best entries -> each entry has a weight assigned
+            if (candidate_list.empty()) break;
+
+            // merge which offers highest savings
+            int selected = random_proportional_rule(candidate_list, weights);
+
+            // merge routes
+            auto i = savings[selected].i;
+            auto j = savings[selected].j;
+            auto route_i_idx = customer_routes[i];
+            auto route_j_idx = customer_routes[j];
+            Route route_i = routes[route_i_idx];
+            Route route_j = routes[route_j_idx];
+
+            if (route_i.front() == i) std::ranges::reverse(route_i);
+            if (route_j.back() == j) std::ranges::reverse(route_j);
+            route_i.insert(route_i.end(), route_j.begin(), route_j.end());
+
+            // save update routes state
+            for (auto c : route_i) {
+                // customer c belongs to route_i (can't be assigned to another route)
+                customer_routes[c] = route_i_idx;
+            }
+
+            // move all capacity occupied in route j -> i afetetr merge
+            // truck prev on route j can be assigned to a different route
+            truck_capacity[route_i_idx] += truck_capacity[route_j_idx];
+            truck_capacity[route_j_idx] = 0.0;
+
+            routes[route_i_idx] = route_i;
+            // route_j has been merge into route_i -> clear route_j
+            routes[route_j_idx].clear();
+        }
+
+        // update curr solution after merge
+        Solution s = routes;
+        return s;
+    }
+
+    /**
+     * Random Proportional Rule:
+     * p_ij^k = [p_ij]^alpha * [eta_ij]^beta / sum[l in N_i^k] { [p_il]^alpha * [eta_il]^beta } if j exists in N_i^k
+     * N_i^k -> feasible neighbourhood (best n/4 swaps)
+     * eta_ij = 1 / d_ij (distance between customers) ~ heuristic value
+     * *^k -> index of ant (not exponent)
+     * alhpa, beta -> relative influence of pheromone vs heursitic
+     *
+     * Intuition:
+     * - At each construction step -> ant k applies probabilistic action rule to determing which customer to visit next
+     * - if alpha = 0, closest customers most likley to be selected
+     * - if beta = 0, only random amplification at work (all next steps are determined by pheromones)
+     * - just use the numerator as a weight to save computing the denominator.
+     *
+     * candidate_list -> best L routes which can be merged
+     */
+    int random_proportional_rule(std::vector<int>& candidate_list, std::vector<double>& weights) {
+        std::discrete_distribution<int> dist(weights.begin(), weights.end());
+        return candidate_list[dist(rng)];
     }
 
     void pheromone_update(std::vector<Solution>& ants) {
@@ -145,7 +291,6 @@ private:
      * -
      */
     void deposit_pheromone(std::vector<Solution>& ants, std::vector<int>& ranked_ant_idxs) {
-
         // desposit global best ants pheromone
         if (!best.empty()) {
             // C^bs
@@ -194,9 +339,7 @@ private:
                 pheromone[prev_c][ps.depot_idx];
             }
         }
-
     }
-
 
     // compute cost (lenght) of all routes in solution
     double solution_cost(Solution& s) {
